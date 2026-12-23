@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """Send alt-detector signals to a Feishu group via a custom-bot webhook.
 
-Reads {"new": [signals]} JSON on stdin. The webhook URL comes from the
+Reads {"new": [signals]} or raw detector output with --state. The webhook URL comes from the
 FEISHU_WEBHOOK_URL environment variable, or from an env file named by
 ALT_DETECTOR_ENV_FILE (default: ./.env). --dry-run prints instead of sending.
 """
+import argparse
+import http.client
 import json
 import os
 import sys
 import urllib.request
+
+import hook_filter
+from detector import REMINDER_SCORE, STRONG_SCORE
 
 TYPE_CN = {
     'breakout_long': '放量突破压力位', 'breakdown_short': '放量跌破支撑',
@@ -26,38 +31,41 @@ def fmt_price(x):
 
 
 def format_signal(s):
-    grade = '强信号' if s['score'] >= 75 else '观察级'
+    grade = '强信号' if s['score'] >= STRONG_SCORE else '观察级'
     side = '做多观察' if s['side'] == 'long' else '做空观察'
     rec = s.get('recommended') or {}
     pnl = s.get('pnl_10u_margin_10x') or {}
     lines = [
-        f"【{grade} {s['score']}分】{s['name']} {side}｜{TYPE_CN.get(s['type'], s['type'])}",
+        f"【{grade} {s['score']}分】{s.get('name') or s['symbol']} {side}｜{TYPE_CN.get(s['type'], s['type'])}",
         f"入场区 {fmt_price(s['entry_zone'][0])}–{fmt_price(s['entry_zone'][1])}"
         f"（{s.get('entry_note', '')}）",
         f"止损 {fmt_price(s['stop'])}｜止盈1 {fmt_price(s['tp1'])}｜止盈2 {fmt_price(s['tp2'])}",
     ]
     if rec:
+        label = '超预算，仅对照' if rec.get('over_budget') else '推荐杠杆'
         lines.append(
-            f"推荐杠杆 {rec['leverage']}x（10U本金）：止盈1 {rec['tp1']:+.2f}U / "
+            f"{label} {rec['leverage']}x（10U本金）：止盈1 {rec['tp1']:+.2f}U / "
             f"止盈2 {rec['tp2']:+.2f}U / 止损 {rec['stop']:+.2f}U")
     if pnl:
+        rate = pnl.get('breakeven_winrate_tp1')
+        rate_text = f"{rate*100:.1f}%" if rate is not None and 0 <= rate <= 1 else '不适用'
         lines.append(
-            f"10x对照：止盈1 {pnl['tp1']:+.2f}U / 止损 {pnl['stop']:+.2f}U，"
-            f"保本胜率 {pnl['breakeven_winrate_tp1']*100:.1f}%")
-    lines.append('；'.join(s.get('reasons', [])))
+            f"10x对照：止盈1 {pnl['tp1']:+.2f}U / 止盈2 {pnl['tp2']:+.2f}U / "
+            f"止损 {pnl['stop']:+.2f}U，TP1保本胜率 {rate_text}")
+    lines.append('，'.join(s.get('reasons') or []))
     lines.append(f"失效：{s.get('invalidation', '')}")
     lines.append(s.get('chart_url', ''))
     return '\n'.join(lines)
 
 
-def main():
-    dry = '--dry-run' in sys.argv
-    data = json.load(sys.stdin)
-    signals = data.get('new', [])
+def deliver(data, dry):
+    if data.get('errors') or data.get('failed'):
+        print('扫描不完整', json.dumps(data.get('errors'), ensure_ascii=False), file=sys.stderr)
+    signals = [s for s in data['new'] if REMINDER_SCORE <= s['score'] <= 100]
     if not signals:
         print('no signals')
         return 0
-    text = '山寨币检测提醒（只提醒不下单，看盘决定）\n\n' + '\n\n'.join(
+    text = '山寨币观察候选（不下单，评分不代表胜率）\n情景按区间中值入场，含估算手续费，未计滑点和资金费。\n\n' + '\n\n'.join(
         format_signal(s) for s in signals)
     if dry:
         print(text)
@@ -79,10 +87,33 @@ def main():
                       ensure_ascii=False).encode()
     req = urllib.request.Request(webhook, data=body,
                                  headers={'Content-Type': 'application/json'})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        result = json.load(resp)
-    print(json.dumps(result, ensure_ascii=False))
-    return 0 if result.get('code') == 0 else 1
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            result = json.load(resp)
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        print(f'webhook request failed ({type(exc).__name__})', file=sys.stderr)
+        return 1
+    if not isinstance(result, dict) or result.get('code') != 0:
+        print('webhook rejected message or returned invalid response', file=sys.stderr)
+        return 1
+    print('sent')
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--state', help='直接读取检测结果，发送成功后更新去重文件')
+    args = parser.parse_args(argv)
+    try:
+        data = json.load(sys.stdin)
+        if args.state:
+            return hook_filter.process(data, args.state, args.dry_run,
+                                       lambda payload: deliver(payload, args.dry_run))
+        return deliver(data, args.dry_run) or int(bool(data.get('errors') or data.get('failed')))
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
+        print(f'reminder failed ({type(exc).__name__})', file=sys.stderr)
+        return 1
 
 
 if __name__ == '__main__':

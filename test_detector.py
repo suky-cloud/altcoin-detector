@@ -1,6 +1,17 @@
+import io
+import json
+import os
+import tempfile
 import unittest
+import urllib.error
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout, redirect_stderr
+from pathlib import Path
 from unittest.mock import patch
+
 import detector
+import feishu_send
+import hook_filter
 
 
 def candle(i, o=100, h=101, l=99, c=100, v=100):
@@ -81,6 +92,341 @@ class DetectorTests(unittest.TestCase):
         info = {'symbols': [dict(symbol=s+'USDT', baseAsset=s, quoteAsset='USDT', contractType='PERPETUAL', status='TRADING') for s in ('BTC', 'USDC', 'COIN', 'MOVE', 'COINUP')]}
         tickers = [dict(symbol=s+'USDT', quoteVolume=str(v), priceChangePercent=str(p)) for s, v, p in [('BTC', 100000000, 1), ('USDC', 90000000, 1), ('COIN', 6000000, 1), ('MOVE', 4000000, 50), ('COINUP', 8000000, 1)]]
         self.assertEqual(detector.universe(info, tickers), ['COINUSDT', 'MOVEUSDT'])
+
+
+def mirrored(rows):
+    return [candle(i, 200-x['open'], 200-x['low'], 200-x['high'], 200-x['close'], x['volume'])
+            for i, x in enumerate(rows)]
+
+
+def range_rows():
+    rows = [candle(i, 100.4, 101, 99.4, 99.9) if i % 2
+            else candle(i, 99.9, 100.8, 99.3, 100.4) for i in range(100)]
+    for i in (60, 75, 90):
+        rows[i]['low'] = 98
+    rows[-1] = candle(99, 98.3, 99.7, 98, 99.2, 150)
+    return rows
+
+
+def sample_signal(long=True, level=100, touches=3, ratio=3, rows=None, hours=None,
+                  ticker=TICKER, **kw):
+    rows = rows or [candle(i, 98.4, 100, 98, 100) for i in range(100)]
+    return detector.make_signal('TESTUSDT', 'breakout_long' if long else 'breakdown_short',
+                                long, rows, hours or hourly(), ticker,
+                                level, touches, ratio, True, **kw)
+
+
+class PatternTests(unittest.TestCase):
+    def kinds(self, rows):
+        return {s['type'] for s in detector.detect('TESTUSDT', rows, hourly(), TICKER)}
+
+    def test_short_break_and_trend_line(self):
+        rows = [candle(i) for i in range(100)]
+        rows[70]['high'] = rows[85]['high'] = 102
+        rows[-2] = candle(98, 101, 103, 101, 102.4, 130)
+        rows[-1] = candle(99, 102.4, 103.4, 102, 102.8)
+        self.assertIn('breakdown_short', self.kinds(mirrored(rows)))
+        rows[-2]['volume'] = 129
+        self.assertNotIn('breakdown_short', self.kinds(mirrored(rows)))
+        rows = [candle(i, 102, 103, 101.5, 102.5) for i in range(100)]
+        rows[70]['low'], rows[85]['low'] = 98, 99
+        rows[-1] = candle(99, 100, 101.5, 99.9, 101, 120)
+        self.assertIn('resistance_reject_short', self.kinds(mirrored(rows)))
+
+    def test_range_both_directions_and_distant_cluster(self):
+        rows = range_rows()
+        for i in (10, 20, 30, 40):
+            rows[i]['low'] = 90
+        self.assertIn('range_support_long', self.kinds(rows))
+        self.assertIn('range_resistance_short', self.kinds(mirrored(rows)))
+
+    def test_doji_does_not_count_as_bearish(self):
+        rows = range_rows()
+        for i, sign in enumerate('++0+0++----+', 88):
+            rows[i] = candle(i, c=100 + {'+': .5, '-': -.5, '0': 0}[sign])
+        rows[90]['low'] = 98
+        rows[-1] = candle(99, 98.3, 99.7, 98, 99.2, 150)
+        self.assertNotIn('range_support_long', self.kinds(rows))
+
+    def test_false_break_stops_outside_wicks(self):
+        rows = range_rows()
+        rows[-1] = candle(99, 99, 99.9, 97, 99.6, 150)
+        for data, kind, sign, wick in [(rows, 'false_break_long', -1, 97),
+                                      (mirrored(rows), 'false_break_short', 1, 103)]:
+            signals = detector.detect('TESTUSDT', data, hourly(), TICKER)
+            s = next(s for s in signals if s['type'] == kind)
+            self.assertAlmostEqual(s['stop'], wick + sign * .2 * s['atr'])
+
+    def test_exhaustion_is_high_risk(self):
+        rows = [candle(i) for i in range(100)]
+        rows[60]['high'], rows[85]['high'] = 105, 103
+        rows[-1] = candle(99, 100, 101, 98, 99, 120)
+        ticker = dict(TICKER, priceChangePercent='50')
+        signals = detector.detect('TESTUSDT', rows, hourly(), ticker)
+        s = next(s for s in signals if s['type'] == 'pump_exhaustion_short')
+        self.assertEqual(s['risk'], 'high')
+        self.assertIn('只观察', s['note'])
+        self.assertNotIn('pump_exhaustion_short', self.kinds(rows))
+
+    def test_level_rechecks_after_averaging_and_96_bar_cutoff(self):
+        points = [(i, v) for i, v in enumerate([99.5, 100, 100.5, 100.5, 100.5], 10)]
+        levels = list(detector.horizontal_levels(points, 100, 1))
+        self.assertIn((4, 100.375), levels)
+        self.assertLess(max(n for n, _ in levels), 5)
+        self.assertEqual(list(detector.horizontal_levels([(3, 99), (4, 99)], 100, 1)), [])
+
+    def test_swings_need_two_strict_neighbors_on_each_side(self):
+        rows = [candle(i) for i in range(5)]
+        rows[2]['high'] = 102
+        self.assertEqual(detector.swings(rows[:-1], 'high'), [])
+        self.assertEqual(detector.swings(rows, 'high'), [(2, 102)])
+        rows[-1]['high'] = 102
+        self.assertEqual(detector.swings(rows, 'high'), [])
+
+
+class ScoreAndRiskTests(unittest.TestCase):
+    def test_overheat_penalty_boundary(self):
+        for long, sign in [(True, 1), (False, -1)]:
+            for change, expected in [(30, 0), (30.01, -15), (-31, 0)]:
+                ticker = dict(TICKER, priceChangePercent=sign*change)
+                sig = sample_signal(long=long, ticker=ticker)
+                self.assertEqual(sig['score_breakdown']['overheat_penalty'], expected)
+
+    def test_gates_are_explainable_and_soft_mode_is_distinct(self):
+        weak = sample_signal(touches=2, ratio=1.79)
+        self.assertGreater(weak['raw_score'], 74)
+        self.assertEqual(weak['raw_score'], sum(weak['score_breakdown'].values()))
+        self.assertEqual((weak['score'], weak['score_cap']), (74, 74))
+        self.assertGreaterEqual(sample_signal(touches=2, ratio=1.8)['score'], 75)
+        down = [candle(i, c=150-i) for i in range(60)]
+        hard = sample_signal(hours=down, touches=6)
+        soft = sample_signal(hours=down, touches=6, trend_mode='soft')
+        self.assertEqual(hard['score'], 69)
+        self.assertEqual(soft['score_breakdown']['trend_1h'], 10)
+        self.assertGreater(soft['score'], 69)
+
+    def test_structure_must_precede_tp2(self):
+        for long in (True, False):
+            for distance, expected in [(1.3, 1.3), (2.5, 1.5), (2.7, 1.5)]:
+                rows = [candle(i) for i in range(100)]
+                if long:
+                    rows[60]['high'] = 100 + distance
+                else:
+                    rows[60]['low'] = 100 - distance
+                sig = sample_signal(long=long, rows=rows)
+                self.assertAlmostEqual(sig['rr_tp1'], expected)
+                self.assertGreater(sig['recommended']['tp2'], sig['recommended']['tp1'])
+
+    def test_wrong_side_stop_invalidates_entire_zone(self):
+        for long, stop in [(True, 99.5), (False, 100.5)]:
+            self.assertIsNone(sample_signal(long=long, level=99 if long else 101, stop_override=stop))
+        self.assertIsNone(sample_signal(stop_override=0))
+        self.assertIsNone(sample_signal(long=False, stop_override=145))
+
+    def test_net_fee_budget_and_breakeven_both_directions(self):
+        for sign in (1, -1):
+            fixed, rec = detector.scenarios(100, 100-sign, 100+1.5*sign, 100+2.5*sign, sign)
+            self.assertAlmostEqual(fixed['stop'], -1 - .0005*(200-sign))
+            self.assertAlmostEqual(fixed['tp1'], 1.5 - .0005*(200+1.5*sign))
+            p = fixed['breakeven_winrate_tp1']
+            self.assertAlmostEqual(p*fixed['tp1'] + (1-p)*fixed['stop'], 0)
+            self.assertEqual(rec['leverage'], 9)
+            self.assertAlmostEqual(rec['stop'], .9*fixed['stop'])
+            self.assertGreaterEqual(rec['stop'], -1)
+
+    def test_over_budget_and_unprofitable_tp1_display(self):
+        wide = sample_signal(stop_override=88)
+        self.assertTrue(wide['recommended']['over_budget'])
+        self.assertIn('超预算', feishu_send.format_signal(wide))
+        tight = sample_signal(stop_override=99.99)
+        self.assertEqual(tight['recommended']['leverage'], 10)
+        self.assertIsNone(tight['pnl_10u_margin_10x']['breakeven_winrate_tp1'])
+        self.assertIn('不适用', feishu_send.format_signal(tight))
+
+
+class ScanTests(unittest.TestCase):
+    def tearDown(self):
+        detector.STOP.clear()
+
+    def test_universe_top_60_then_absolute_movers_and_80_cap(self):
+        symbols = [f'X{i}USDT' for i in range(90)]
+        info = {'symbols': [dict(symbol=s, baseAsset=s[:-4], quoteAsset='USDT',
+                                 contractType='PERPETUAL', status='TRADING') for s in symbols]}
+        tickers = [dict(symbol=s, quoteVolume=6000000-i if i < 60 else 3000000,
+                        priceChangePercent=-i) for i, s in enumerate(symbols)]
+        self.assertEqual(detector.universe(info, tickers, 100), symbols[:60]+symbols[89:69:-1])
+
+    def test_shared_cutoff_before_first_request_even_if_hour_rolls(self):
+        def rows(n, interval):
+            return [[i*interval, 100, 101, 99, 100, 50, (i+1)*interval-1] for i in range(n)]
+        m15, h1 = rows(220, 900000), rows(55, 3600000)
+        m15[-1][2] = h1[-1][2] = 500
+        clock = [55*3600-.1]
+
+        def request(path, params):
+            clock[0] += .2
+            return m15 if params['interval'] == '15m' else h1
+
+        with patch.object(detector, 'request', request), patch.object(detector.time, 'time', lambda: clock[0]), \
+                patch.object(detector, 'detect') as detect:
+            detector.scan_symbol('TESTUSDT', TICKER)
+        _, candles, hours, _ = detect.call_args[0]
+        self.assertEqual((len(candles), len(hours)), (219, 54))
+        self.assertEqual(candles[-1]['high'], 101)
+        self.assertEqual(hours[-1]['high'], 101)
+
+    def test_close_boundary_and_bad_data(self):
+        one = [0, 100, 101, 99, 100, 10, 999]
+        self.assertFalse(detector.closed_klines([one], 999))
+        self.assertEqual(len(detector.closed_klines([one], 1000, 1000)), 1)
+        for rows in ([one], [one, one], [one, [2000, 100, 101, 99, 100, 10, 2999]]):
+            with self.assertRaises(ValueError):
+                detector.closed_klines(rows, 3000, 1000)
+        for idx, val in [(4, 'NaN'), (1, 0), (2, 98), (5, -1), (5, 'inf')]:
+            bad = one.copy()
+            bad[idx] = val
+            with self.assertRaises(ValueError):
+                detector.closed_klines([bad], 1000)
+
+    def test_actual_http_error_path_sets_stop(self):
+        for code in (429, 418):
+            detector.STOP.clear()
+            exc = urllib.error.HTTPError('https://example.invalid/', code, 'limit', {}, None)
+            with patch.object(detector.urllib.request, 'urlopen', side_effect=exc) as call:
+                for _ in range(2):
+                    with self.assertRaises(detector.RateLimited):
+                        detector.request('/test')
+                self.assertEqual(call.call_count, 1)
+
+    def run_scan(self, symbols, request):
+        out = io.StringIO()
+        with patch.object(detector, 'request', request), redirect_stdout(out):
+            status = detector.main(['--symbols', ','.join(symbols)])
+        return status, json.loads(out.getvalue())
+
+    def test_rate_limit_counts_cancelled_symbols_once(self):
+        symbols = [f'S{i}' for i in range(50)]
+
+        def request(path, params=None):
+            if not params:
+                return [dict(TICKER, symbol=s) for s in symbols]
+            detector.STOP.set()
+            raise detector.RateLimited()
+
+        status, result = self.run_scan(symbols, request)
+        self.assertEqual(status, 1)
+        self.assertEqual(result['failed'], len(symbols))
+        self.assertEqual(result['errors'], [{'error': 'rate_limited'}])
+
+    def test_malformed_and_missing_ticker_are_local_failures(self):
+        def request(path, params=None):
+            if not params:
+                return [dict(TICKER, symbol='A', quoteVolume='NaN'), dict(TICKER, symbol='B')]
+            raise TimeoutError('timeout')
+
+        status, result = self.run_scan(['A', 'B', 'C'], request)
+        self.assertEqual((status, result['failed']), (1, 3))
+        errors = {err['symbol']: err['error'] for err in result['errors']}
+        self.assertEqual(errors['B'], 'timeout')
+        for sym in ('A', 'C'):
+            self.assertIn('ticker', errors[sym])
+
+    def test_threshold_best_per_symbol_and_stable_ties(self):
+        symbols = ['C', 'B', 'A', 'D', 'D']
+        tickers = [dict(TICKER, symbol=s) for s in symbols]
+
+        def scan(symbol, ticker, cutoff):
+            return [dict(symbol=symbol, score=n) for n in (45, dict(A=70, B=70, C=69, D=75)[symbol])]
+
+        with patch.object(detector, 'scan_symbol', scan):
+            status, result = self.run_scan(symbols, lambda path: tickers)
+        self.assertEqual((status, result['scanned']), (0, 4))
+        self.assertEqual([s['symbol'] for s in result['signals']], ['D', 'A', 'B'])
+
+
+class ReminderTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / 'seen.json'
+        self.data = {'signals': [sample_signal()]}
+
+    def test_cooldown_threshold_and_backfill(self):
+        seen = {s+'|t': {'ts': 1, 'score': 70} for s in 'ABC'}
+        signals = [dict(symbol=s, type='t', score=95-i) for i, s in enumerate('ABCDEFG')]
+        self.assertEqual([s['symbol'] for s in hook_filter.select_signals(signals, seen, 21600)],
+                         list('DEF'))
+        self.assertNotIn('G|t', seen)
+        signals = [dict(symbol='A', type=t, score=n) for t, n in [('t', 70), ('u', 75), ('v', 69)]]
+        self.assertEqual([s['type'] for s in hook_filter.select_signals(signals, seen, 21601)], ['u', 't'])
+
+    def test_concurrent_filters_share_a_single_cooldown(self):
+        emitted = []
+
+        def emit(payload):
+            emitted.extend(payload['new'])
+            return 0
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            jobs = [pool.submit(hook_filter.process, self.data, self.path, False, emit)
+                    for _ in range(4)]
+            for job in jobs:
+                self.assertEqual(job.result(), 0)
+        self.assertEqual(len(emitted), 1)
+
+    def test_dry_run_has_no_side_effects_and_displays_grades(self):
+        self.data['signals'] = [dict(sample_signal(), score=n, symbol=str(n)) for n in (69, 70, 74, 75)]
+        out = io.StringIO()
+        with patch('sys.stdin', io.StringIO(json.dumps(self.data))), redirect_stdout(out), \
+                patch.object(feishu_send.urllib.request, 'urlopen') as send:
+            self.assertEqual(feishu_send.main(['--dry-run', '--state', str(self.path)]), 0)
+            send.assert_not_called()
+        self.assertEqual(list(self.path.parent.iterdir()), [])
+        self.assertIn('强信号 75分', out.getvalue())
+        self.assertEqual(out.getvalue().count('观察级'), 2)
+        self.assertNotIn('69分', out.getvalue())
+
+    def test_state_only_committed_after_successful_delivery(self):
+        def run():
+            with patch('sys.stdin', io.StringIO(json.dumps(self.data))), redirect_stdout(io.StringIO()), \
+                    redirect_stderr(io.StringIO()):
+                return feishu_send.main(['--state', str(self.path)])
+
+        with patch.dict(os.environ, FEISHU_WEBHOOK_URL='https://open.feishu.cn/mock'), \
+                patch.object(feishu_send.urllib.request, 'urlopen') as send:
+            send.side_effect = [TimeoutError(), io.BytesIO(b'bad'), io.BytesIO(b'{"code":1}'),
+                                io.BytesIO(b'{"code":0}')]
+            for _ in range(3):
+                self.assertEqual(run(), 1)
+                self.assertFalse(self.path.exists())
+            self.assertEqual(run(), 0)
+            self.assertIn('TESTUSDT|breakout_long', json.loads(self.path.read_text()))
+            self.assertEqual(run(), 0)
+            self.assertEqual(send.call_count, 4)
+
+    def test_corrupt_state_not_overwritten_or_sent(self):
+        for text in ('{', '[]', '{"A":{"ts":"bad"}}'):
+            self.path.write_text(text)
+            with self.assertRaises(ValueError):
+                hook_filter.process(self.data, self.path, False, lambda _: self.fail('unexpected delivery'))
+            self.assertEqual(self.path.read_text(), text)
+
+    def test_interrupted_replace_preserves_original(self):
+        self.path.write_text('{}')
+        with patch.object(hook_filter.os, 'replace', side_effect=OSError('full')):
+            with self.assertRaises(OSError):
+                hook_filter.save_state(self.path, {'A': {'ts': 100}})
+        self.assertEqual(self.path.read_text(), '{}')
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_partial_scan_errors_pass_through_filter(self):
+        self.data.update(errors=[{'error': 'rate_limited'}], failed=2)
+        out = io.StringIO()
+        with patch('sys.stdin', io.StringIO(json.dumps(self.data))), redirect_stdout(out):
+            self.assertEqual(hook_filter.main([str(self.path), '--dry-run']), 1)
+        filtered = json.loads(out.getvalue())
+        self.assertEqual(filtered['errors'], self.data['errors'])
+        self.assertEqual(len(filtered['new']), 1)
 
 
 if __name__ == '__main__':

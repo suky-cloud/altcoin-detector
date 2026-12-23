@@ -1,47 +1,104 @@
 #!/usr/bin/env python3
-"""Dedup detector signals for the reminder hook.
-
-Reads detector JSON on stdin, keeps a seen-state file, prints
-{"new": [trimmed signals]}. Same symbol+type within 6h is suppressed
-unless the score improved by >=10. --dry-run does not write state.
-"""
+"""Deduplicate detector JSON by symbol and type for six hours."""
+import argparse
+import contextlib
+import fcntl
 import json
+import math
+import os
 import sys
+import tempfile
 import time
+
+from detector import REMINDER_SCORE
 
 COOLDOWN = 6 * 3600
 KEEP = ("symbol", "name", "type", "side", "score", "score_breakdown", "price",
         "level", "entry_zone", "entry_note", "stop", "tp1", "tp2", "rr_tp1",
-        "vol_ratio", "change_24h_pct", "candle_time", "reasons",
-        "invalidation", "risk", "chart_url", "pnl_10u_margin_10x", "recommended")
+        "vol_ratio", "change_24h_pct", "candle_time", "reasons", "note",
+        "raw_score", "score_cap", "invalidation", "risk", "chart_url",
+        "pnl_10u_margin_10x", "recommended")
 
 
-def main():
-    state_path = sys.argv[1]
-    dry = len(sys.argv) > 2 and sys.argv[2] == "--dry-run"
-    data = json.load(sys.stdin)
+def load_state(path, now):
     try:
-        seen = json.load(open(state_path))
-    except Exception:
-        seen = {}
-    now = time.time()
+        with open(path, encoding="utf-8") as fh:
+            seen = json.load(fh)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(seen, dict):
+        raise ValueError("invalid state file")
+    for record in seen.values():
+        if not isinstance(record, dict) or not isinstance(record.get("ts"), (int, float)):
+            raise ValueError("invalid state record")
+        if not math.isfinite(record["ts"]) or record["ts"] > now:
+            raise ValueError("invalid state timestamp")
+    return {k: v for k, v in seen.items() if now - v["ts"] < 7 * 86400}
+
+
+def save_state(path, seen):
+    tmp = tempfile.NamedTemporaryFile("w", dir=os.path.dirname(os.path.abspath(path)),
+                                      encoding="utf-8", delete=False)
+    try:
+        with tmp as fh:
+            json.dump(seen, fh, allow_nan=False)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp.name, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp.name)
+
+
+def select_signals(signals, seen, now):
     fresh = []
-    for sig in data.get("signals", [])[:3]:
+    for sig in sorted(signals, key=lambda s: -s["score"]):
+        if not REMINDER_SCORE <= sig["score"] <= 100:
+            continue
         key = sig["symbol"] + "|" + sig["type"]
         prev = seen.get(key)
-        if prev and now - prev["ts"] < COOLDOWN and sig["score"] < prev["score"] + 10:
+        if prev and now - prev["ts"] < COOLDOWN:
             continue
-        fresh.append({k: sig.get(k) for k in KEEP})
+        fresh.append({k: sig[k] for k in KEEP if k in sig})
         seen[key] = {"ts": now, "score": sig["score"]}
-    # prune old entries
-    seen = {k: v for k, v in seen.items() if now - v["ts"] < 7 * 86400}
-    if not dry:
-        with open(state_path, "w") as fh:
-            json.dump(seen, fh)
-    print(json.dumps({"new": fresh, "scanned": data.get("scanned"),
-                      "failed": data.get("failed"),
-                      "scanned_at": data.get("scanned_at")}, ensure_ascii=False))
+        if len(fresh) == 3:
+            break
+    return fresh
+
+
+def process(data, state_path, dry, emit):
+    """Hold the lock through delivery. Only a successful callback commits state."""
+    lock = contextlib.nullcontext() if dry else open(os.fspath(state_path) + ".lock", "a")
+    with lock as fh:
+        if not dry:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+        now = time.time()
+        seen = load_state(state_path, now)
+        fresh = select_signals(data["signals"], seen, now)
+        payload = {key: data.get(key) for key in ("scanned", "failed", "scanned_at")}
+        payload.update(new=fresh, errors=data.get("errors", []))
+        status = emit(payload)
+        if not dry and status == 0:
+            save_state(state_path, seen)
+        return status or int(bool(payload["errors"] or payload["failed"]))
+
+
+def print_payload(payload):
+    print(json.dumps(payload, ensure_ascii=False, allow_nan=False), flush=True)
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("state_path")
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        return process(json.load(sys.stdin), args.state_path, args.dry_run, print_payload)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"filter failed: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
