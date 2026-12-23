@@ -257,8 +257,12 @@ def detect(symbol, candles, hourly, ticker):
         candidates = []
         direction = 1 if long else -1
         for count, level in levels:
-            valid = all(direction * (bar['close'] - level) > 0 and
-                        direction * (bar['close'] - bar['open']) > 0 for bar in (prev, c))
+            # Fresh crossing only: the bar before the two confirmation bars
+            # must still be on the other side of the level, otherwise the
+            # breakout already happened and this alert would be stale.
+            valid = (direction * (candles[-3]['close'] - level) <= 0 and
+                     all(direction * (bar['close'] - level) > 0 and
+                         direction * (bar['close'] - bar['open']) > 0 for bar in (prev, c)))
             if valid and ratio >= 1.3 and abs(c['close']-level) <= 1.2*a:
                 candidates.append((abs(c['close']-level), level, count))
         if candidates:
@@ -309,7 +313,7 @@ def detect(symbol, candles, hourly, ticker):
                     symbol, false_kind, long, candles, hourly, ticker, level, count,
                     ratio_c, True, note='假突破收回，多空博弈位，止损放影线外',
                     trend_mode='soft', stop_override=stop_fb)
-            elif battle and (rejection or engulf):
+            elif battle and (rejection or engulf) and ratio_c >= 0.3:
                 note = '震荡博弈位：阴阳交替、位被反复测试' + ('，吞没确认' if engulf else '，拒绝形态确认')
                 signal = make_signal(
                     symbol, range_kind, long, candles, hourly, ticker, level, count,
@@ -321,7 +325,9 @@ def detect(symbol, candles, hourly, ticker):
                 break
     change4h = (c['close']/candles[-17]['close']-1)*100
     pumped = change4h >= 25 or float(ticker.get('priceChangePercent', 0)) >= 50
+    # First close below EMA20 only; already-below is a stale exhaustion state.
     if (pumped and ratio_c >= 1.2 and len(highs) >= 2 and highs[-1][1] < highs[-2][1]
+            and prev['close'] >= ema([x['close'] for x in candles[:-1]], 20)
             and c['close'] < ema([x['close'] for x in candles], 20)):
         signals.append(make_signal(symbol, 'pump_exhaustion_short', False, candles, hourly,
                                    ticker, highs[-1][1], 2, ratio_c, True, risk='high',

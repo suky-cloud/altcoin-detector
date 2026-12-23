@@ -38,6 +38,16 @@ class DetectorTests(unittest.TestCase):
         self.assertEqual(signal['side'], 'long')
         self.assertEqual(signal['score'], max(0, min(100, sum(signal['score_breakdown'].values()))))
 
+    def test_stale_breakout_not_reported(self):
+        rows = [candle(i) for i in range(100)]
+        rows[70]['high'] = 102
+        rows[85]['high'] = 102.1
+        rows[-3] = candle(97, 101.8, 102.6, 101.5, 102.3, 150)
+        rows[-2] = candle(98, 102.3, 103, 102, 102.6, 150)
+        rows[-1] = candle(99, 102.6, 103.4, 102.2, 103.0, 120)
+        kinds = [s['type'] for s in detector.detect('TESTUSDT', rows, hourly(), TICKER)]
+        self.assertNotIn('breakout_long', kinds)
+
     def test_support_bounce_long(self):
         rows = [candle(i, 102, 103, 101.5, 102.5) for i in range(100)]
         rows[70]['low'] = 98
