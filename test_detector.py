@@ -91,7 +91,7 @@ class DetectorTests(unittest.TestCase):
     def test_universe_filters_and_ranks(self):
         info = {'symbols': [dict(symbol=s+'USDT', baseAsset=s, quoteAsset='USDT', contractType='PERPETUAL', status='TRADING') for s in ('BTC', 'USDC', 'COIN', 'MOVE', 'COINUP')]}
         tickers = [dict(symbol=s+'USDT', quoteVolume=str(v), priceChangePercent=str(p)) for s, v, p in [('BTC', 100000000, 1), ('USDC', 90000000, 1), ('COIN', 6000000, 1), ('MOVE', 4000000, 50), ('COINUP', 8000000, 1)]]
-        self.assertEqual(detector.universe(info, tickers), ['COINUSDT', 'MOVEUSDT'])
+        self.assertEqual(detector.universe(info, tickers), ['BTCUSDT', 'COINUSDT', 'MOVEUSDT'])
 
 
 def mirrored(rows):
@@ -248,13 +248,13 @@ class ScanTests(unittest.TestCase):
     def tearDown(self):
         detector.STOP.clear()
 
-    def test_universe_top_60_then_absolute_movers_and_80_cap(self):
+    def test_universe_liquid_then_absolute_movers(self):
         symbols = [f'X{i}USDT' for i in range(90)]
         info = {'symbols': [dict(symbol=s, baseAsset=s[:-4], quoteAsset='USDT',
                                  contractType='PERPETUAL', status='TRADING') for s in symbols]}
         tickers = [dict(symbol=s, quoteVolume=6000000-i if i < 60 else 3000000,
                         priceChangePercent=-i) for i, s in enumerate(symbols)]
-        self.assertEqual(detector.universe(info, tickers, 100), symbols[:60]+symbols[89:69:-1])
+        self.assertEqual(detector.universe(info, tickers, 100), symbols[:60]+symbols[89:59:-1])
 
     def test_shared_cutoff_before_first_request_even_if_hour_rolls(self):
         def rows(n, interval):

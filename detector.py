@@ -329,22 +329,30 @@ def detect(symbol, candles, hourly, ticker):
     return [s for s in signals if s is not None]
 
 
-def universe(info, tickers, top=80):
-    excluded = {'BTCUSDT', 'ETHUSDT'}
+MAJORS = ('BTCUSDT', 'ETHUSDT', 'BNBUSDT', 'SOLUSDT', 'XRPUSDT', 'DOGEUSDT',
+          'ADAUSDT', 'TRXUSDT', 'LINKUSDT', 'AVAXUSDT', 'LTCUSDT', 'BCHUSDT',
+          'NEARUSDT', 'SUIUSDT', '1000PEPEUSDT')
+
+
+def universe(info, tickers, top=150):
     stable = {'USDT', 'USDC', 'BUSD', 'FDUSD', 'TUSD', 'USDP', 'DAI', 'EUR', 'EURC', 'USD1', 'PYUSD'}
     allowed = set()
     for item in info['symbols']:
         base = item.get('baseAsset', '')
         if (item.get('quoteAsset') == 'USDT' and item.get('contractType') == 'PERPETUAL'
-                and item.get('status') == 'TRADING' and item['symbol'] not in excluded
+                and item.get('status') == 'TRADING'
                 and base not in stable and not base.endswith(('UP', 'DOWN', 'BULL', 'BEAR'))):
             allowed.add(item['symbol'])
     eligible = [t for t in tickers if t['symbol'] in allowed]
-    liquid = sorted((t for t in eligible if float(t['quoteVolume']) >= 5_000_000), key=lambda x: float(x['quoteVolume']), reverse=True)[:60]
-    movers = sorted((t for t in eligible if float(t['quoteVolume']) >= 3_000_000), key=lambda x: abs(float(x['priceChangePercent'])), reverse=True)
+    by_symbol = {t['symbol']: t for t in eligible}
+    majors = [by_symbol[s] for s in MAJORS if s in by_symbol]
+    liquid = sorted((t for t in eligible if float(t['quoteVolume']) >= 5_000_000),
+                    key=lambda x: float(x['quoteVolume']), reverse=True)[:max(60, top * 2 // 3)]
+    movers = sorted((t for t in eligible if float(t['quoteVolume']) >= 3_000_000),
+                    key=lambda x: abs(float(x['priceChangePercent'])), reverse=True)
     result, seen = [], set()
-    for item in liquid + movers:
-        if item['symbol'] not in seen and len(result) < min(80, max(0, top)):
+    for item in majors + liquid + movers:
+        if item['symbol'] not in seen and len(result) < min(200, max(0, top)):
             result.append(item['symbol'])
             seen.add(item['symbol'])
     return result
@@ -376,7 +384,7 @@ def scan_symbol(symbol, ticker, cutoff_ms=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description='合约观察候选检测器（不下单）')
     parser.add_argument('--min-score', type=float, default=REMINDER_SCORE)
-    parser.add_argument('--top', type=int, default=80)
+    parser.add_argument('--top', type=int, default=150)
     parser.add_argument('--symbols', help='逗号分隔的交易对')
     parser.add_argument('--pretty', action='store_true')
     args = parser.parse_args(argv)

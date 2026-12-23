@@ -18,7 +18,7 @@ python3 detector.py --min-score 75 --top 40 --pretty
 python3 detector.py --symbols SOLUSDT,XRPUSDT --pretty
 ```
 
-默认币池取 TRADING 的 USDT 永续，排除 BTC、ETH、常见稳定币及按名称识别的杠杆代币。先按 24h 成交额取至少 500 万 USDT 的前 60，再从至少 300 万的币里按 24h 涨跌幅绝对值降序补足，去重后最多 80 个。`--top` 限制默认币池大小。`--symbols` 跳过筛选，仍需有效的 24h 行情。
+默认币池取 TRADING 的 USDT 永续，排除常见稳定币及按名称识别的杠杆代币。BTC、ETH、BNB、SOL 等主流币固定纳入；其余先按 24h 成交额取至少 500 万 USDT 的流动性靠前者，再从至少 300 万的币里按 24h 涨跌幅绝对值降序补足，去重后默认最多 150 个。`--top` 限制默认币池大小（上限 200）。`--symbols` 跳过筛选，仍需有效的 24h 行情。
 
 标准输出是 JSON。`scanned_at` 为整轮 K 线的 UTC 截止时刻，`universe`、`scanned`、`failed` 分别记录入选、成功和失败数。最多 8 个线程，请求超时 10 秒。HTTP 429 或 418 触发停止标记并取消待执行任务，已发出的请求无法撤回。未完成的币计入失败，`errors` 标记 `rate_limited`。有错误时返回 1，仍可在 `signals` 中看到已完成的结果。
 
