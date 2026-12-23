@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deduplicate detector JSON by symbol and type for six hours."""
+"""Deduplicate detector JSON by symbol, type and timeframe for six hours."""
 import argparse
 import contextlib
 import fcntl
@@ -13,7 +13,7 @@ import time
 from detector import REMINDER_SCORE
 
 COOLDOWN = 6 * 3600
-KEEP = ("symbol", "name", "type", "side", "score", "score_breakdown", "price",
+KEEP = ("symbol", "name", "type", "timeframe", "side", "score", "score_breakdown", "price",
         "level", "entry_zone", "entry_note", "stop", "tp1", "tp2", "rr_tp1",
         "vol_ratio", "change_24h_pct", "candle_time", "reasons", "note",
         "raw_score", "score_cap", "invalidation", "risk", "chart_url",
@@ -55,8 +55,14 @@ def select_signals(signals, seen, now):
     for sig in sorted(signals, key=lambda s: -s["score"]):
         if not REMINDER_SCORE <= sig["score"] <= 100:
             continue
-        key = sig["symbol"] + "|" + sig["type"]
+        legacy_key = sig["symbol"] + "|" + sig["type"]
+        timeframe = sig.get("timeframe", "15m")
+        key = legacy_key + "|" + timeframe
         prev = seen.get(key)
+        if timeframe == "15m":
+            legacy = seen.get(legacy_key)
+            if legacy and (not prev or legacy["ts"] > prev["ts"]):
+                prev = legacy
         if prev and now - prev["ts"] < COOLDOWN:
             continue
         fresh.append({k: sig[k] for k in KEEP if k in sig})

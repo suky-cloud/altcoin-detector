@@ -74,6 +74,30 @@ class DetectorTests(unittest.TestCase):
         self.assertLessEqual(sig['recommended']['leverage'], 10)
         self.assertIn('tp1', sig['pnl_10u_margin_10x'])
 
+
+    def test_long_trend_breakout_and_period_label(self):
+        rows = [candle(i) for i in range(100)]
+        rows[70]['high'], rows[85]['high'] = 102, 102.1
+        rows[-2] = candle(98, 101.5, 103, 101, 102.4, 150)
+        rows[-1] = candle(99, 102.4, 103.4, 102, 102.8, 120)
+        signal = next(s for s in detector.detect('TESTUSDT', rows, hourly(), TICKER, timeframe='1h')
+                      if s['type'] == 'breakout_long')
+        self.assertEqual(signal['timeframe'], '1h')
+        self.assertIn('4小时趋势对齐', signal['reasons'])
+        self.assertIn('trend_4h', signal['score_breakdown'])
+        self.assertIn('长趋势 1h', feishu_send.format_signal(signal))
+
+    def test_exhaustion_uses_four_hour_window(self):
+        rows = [candle(i) for i in range(100)]
+        rows[60]['high'], rows[85]['high'] = 105, 103
+        rows[-17] = candle(83, 70, 71, 69, 70)
+        rows[-1] = candle(99, 100, 101, 98, 99, 120)
+        kinds = lambda: [s['type'] for s in detector.detect('TESTUSDT', rows, hourly(), TICKER, timeframe='1h')]
+        self.assertNotIn('pump_exhaustion_short', kinds())
+        rows[-5] = candle(95, 70, 71, 69, 70)
+        rows[-1] = candle(99, 100, 101, 96, 97, 120)
+        self.assertIn('pump_exhaustion_short', kinds())
+
     def test_no_signal(self):
         rows = [candle(i) for i in range(100)]
         self.assertEqual(detector.detect('TESTUSDT', rows, hourly(), TICKER), [])
@@ -84,7 +108,7 @@ class DetectorTests(unittest.TestCase):
         closed = detector.closed_klines(rows, now_ms=1000000)
         self.assertEqual(len(closed), 1)
         self.assertEqual(closed[-1]['close'], 100)
-        with patch.object(detector, 'request', side_effect=[rows, rows]), patch.object(detector.time, 'time', return_value=1000):
+        with patch.object(detector, 'request', side_effect=[rows, rows, rows]), patch.object(detector.time, 'time', return_value=1000):
             with self.assertRaises(ValueError):
                 detector.scan_symbol('TESTUSDT', TICKER)
 
@@ -267,21 +291,26 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(detector.universe(info, tickers, 100), symbols[:60]+symbols[89:59:-1])
 
     def test_shared_cutoff_before_first_request_even_if_hour_rolls(self):
+        cutoff = 244 * 3600
         def rows(n, interval):
-            return [[i*interval, 100, 101, 99, 100, 50, (i+1)*interval-1] for i in range(n)]
-        m15, h1 = rows(220, 900000), rows(55, 3600000)
-        m15[-1][2] = h1[-1][2] = 500
-        clock = [55*3600-.1]
+            end = cutoff * 1000 // interval
+            return [[i*interval, 100, 101, 99, 100, 50, (i+1)*interval-1] for i in range(end-n, end)]
+        m15, h1, h4 = rows(220, 900000), rows(120, 3600000), rows(61, 14400000)
+        m15[-1][2] = h1[-1][2] = h4[-1][2] = 500
+        clock = [cutoff-.1]
 
         def request(path, params):
             clock[0] += .2
-            return m15 if params['interval'] == '15m' else h1
+            return {'15m': m15, '1h': h1, '4h': h4}[params['interval']]
 
         with patch.object(detector, 'request', request), patch.object(detector.time, 'time', lambda: clock[0]), \
-                patch.object(detector, 'detect') as detect:
+                patch.object(detector, 'detect', return_value=[]) as detect:
             detector.scan_symbol('TESTUSDT', TICKER)
-        _, candles, hours, _ = detect.call_args[0]
-        self.assertEqual((len(candles), len(hours)), (219, 54))
+        _, candles, hours, _ = detect.call_args_list[0].args
+        _, long_candles, trend, _ = detect.call_args_list[1].args
+        self.assertEqual((len(candles), len(hours), len(trend)), (219, 119, 60))
+        self.assertEqual(long_candles, hours)
+        self.assertEqual(detect.call_args_list[1].kwargs['timeframe'], '1h')
         self.assertEqual(candles[-1]['high'], 101)
         self.assertEqual(hours[-1]['high'], 101)
 
@@ -341,6 +370,16 @@ class ScanTests(unittest.TestCase):
         for sym in ('A', 'C'):
             self.assertIn('ticker', errors[sym])
 
+
+    def test_each_timeframe_keeps_best_signal(self):
+        signals = [dict(symbol='A', timeframe=period, score=score)
+                   for period, score in [('15m', 72), ('15m', 75), ('1h', 74)]]
+        with patch.object(detector, 'scan_symbol', return_value=signals):
+            status, result = self.run_scan(['A'], lambda path: [dict(TICKER, symbol='A')])
+        self.assertEqual(status, 0)
+        self.assertEqual([(s['timeframe'], s['score']) for s in result['signals']],
+                         [('15m', 75), ('1h', 74)])
+
     def test_threshold_best_per_symbol_and_stable_ties(self):
         symbols = ['C', 'B', 'A', 'D', 'D']
         tickers = [dict(TICKER, symbol=s) for s in symbols]
@@ -369,6 +408,18 @@ class ReminderTests(unittest.TestCase):
         self.assertNotIn('G|t', seen)
         signals = [dict(symbol='A', type=t, score=n) for t, n in [('t', 70), ('u', 75), ('v', 69)]]
         self.assertEqual([s['type'] for s in hook_filter.select_signals(signals, seen, 21601)], ['u', 't'])
+
+
+    def test_periods_have_independent_cooldowns_and_legacy_short_state(self):
+        signals = [dict(sample_signal(), timeframe=period) for period in ('15m', '1h')]
+        seen = {'TESTUSDT|breakout_long': {'ts': 100, 'score': 75}}
+        selected = hook_filter.select_signals(signals, seen, 101)
+        self.assertEqual([s['timeframe'] for s in selected], ['1h'])
+        self.assertIn('TESTUSDT|breakout_long|1h', seen)
+        self.assertEqual(hook_filter.select_signals(signals, seen, 102), [])
+        seen = {}
+        self.assertEqual(len(hook_filter.select_signals(signals, seen, 101)), 2)
+        self.assertIn('TESTUSDT|breakout_long|15m', seen)
 
     def test_concurrent_filters_share_a_single_cooldown(self):
         emitted = []
@@ -410,7 +461,7 @@ class ReminderTests(unittest.TestCase):
                 self.assertEqual(run(), 1)
                 self.assertFalse(self.path.exists())
             self.assertEqual(run(), 0)
-            self.assertIn('TESTUSDT|breakout_long', json.loads(self.path.read_text()))
+            self.assertIn('TESTUSDT|breakout_long|15m', json.loads(self.path.read_text()))
             self.assertEqual(run(), 0)
             self.assertEqual(send.call_count, 4)
 

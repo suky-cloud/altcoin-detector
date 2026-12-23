@@ -137,7 +137,7 @@ def scenarios(entry, stop, tp1, tp2, direction):
 
 
 def make_signal(symbol, kind, long, candles, hourly, ticker, level, touches, ratio, quality,
-                risk='normal', note=None, trend_mode='required', stop_override=None):
+                risk='normal', note=None, trend_mode='required', stop_override=None, timeframe='15m'):
     c = candles[-1]
     a = atr(candles)
     price = c['close']
@@ -147,11 +147,13 @@ def make_signal(symbol, kind, long, candles, hourly, ticker, level, touches, rat
     aligned = trend_ok(hourly, long)
     span = max(c['high'] - c['low'], 1e-12)
     body_ratio = abs(c['close'] - c['open']) / span
+    trend_period = '1h' if timeframe == '15m' else '4h'
+    trend_label = '1小时' if timeframe == '15m' else '4小时'
     breakdown = {
-        # Line quality and 1h trend dominate the ranking, per the owner's spec.
+        # Line quality and background trend dominate the ranking.
         'touches': min(20, 12 + max(0, touches-2)*2),
         'volume': min(15, round(max(0, ratio-0.5) * 7.5)),
-        'trend_1h': 20 if aligned else (10 if trend_mode == 'soft' else 0),
+        f'trend_{trend_period}': 20 if aligned else (10 if trend_mode == 'soft' else 0),
         'freshness_distance': max(0, round(15 - min(distance, 1.5)*7)),
         'candle_quality': round(5 + 10 * body_ratio) if quality else 5,
         'liquidity': min(10, max(0, round(4 * math.log10(max(quote, 1)/1_000_000) + 3))),
@@ -162,7 +164,7 @@ def make_signal(symbol, kind, long, candles, hourly, ticker, level, touches, rat
     gate = None
     if not aligned and trend_mode == 'required':
         cap = REMINDER_SCORE - 1
-        gate = '1小时趋势未对齐'
+        gate = f'{trend_label}趋势未对齐'
     elif touches < 3 and not (ratio >= 1.8 and aligned):
         cap = STRONG_SCORE - 1
         gate = '触点计分不足3次且未同时满足量比≥1.8和趋势对齐'
@@ -177,7 +179,9 @@ def make_signal(symbol, kind, long, candles, hourly, ticker, level, touches, rat
     r = direction * (entry - stop)
     tp1, tp2 = entry + direction*1.5*r, entry + direction*2.5*r
     structures = swings(candles[:-1], 'high' if long else 'low')
-    eligible = [v for _, v in structures if 1.2*r <= direction*(v-entry) and direction*(tp2-v) > 0]
+    # TP1 structure capped at 2.0R: a far super-level makes expectancy look
+    # inflated; distant structure belongs to TP2 territory, not TP1.
+    eligible = [v for _, v in structures if 1.2*r <= direction*(v-entry) <= 2.0*r]
     if eligible:
         tp1 = min(eligible, key=lambda v: direction*(v-entry))
     if tp2 <= 0 or direction*(tp2-tp1) <= 0:
@@ -186,7 +190,7 @@ def make_signal(symbol, kind, long, candles, hourly, ticker, level, touches, rat
                  else f'测试或触线 {touches} 次')
     reasons = ['观察候选，需人工确认', structure, f'量比 {ratio:.2f}']
     if aligned:
-        reasons.append('1小时趋势对齐')
+        reasons.append(f'{trend_label}趋势对齐')
     elif trend_mode == 'soft':
         reasons.append('震荡博弈位，不要求趋势对齐')
     if gate:
@@ -201,7 +205,7 @@ def make_signal(symbol, kind, long, candles, hourly, ticker, level, touches, rat
     result = dict(symbol=symbol, name=symbol[:-4] if symbol.endswith('USDT') else symbol,
                   pnl_10u_margin_10x=fixed, raw_score=raw_score, score_cap=cap,
                   recommended=rec,
-                  type=kind, side='long' if long else 'short', score=score,
+                  type=kind, timeframe=timeframe, side='long' if long else 'short', score=score,
                   entry_note='位置到最近收盘价之间，不追价' if distance > 0.3 else '最近收盘价附近',
                   score_breakdown=breakdown, price=price, level=level, entry_zone=zone,
                   stop=stop, tp1=tp1, tp2=tp2, rr_tp1=abs(tp1-entry)/r, atr=a,
@@ -241,7 +245,9 @@ def range_pattern(c, prev, long, level, a):
     return rejection, engulf, false_break, stop_fb
 
 
-def detect(symbol, candles, hourly, ticker):
+def detect(symbol, candles, hourly, ticker, timeframe='15m'):
+    if timeframe not in ('15m', '1h'):
+        raise ValueError('unsupported timeframe')
     if len(candles) < 50 or len(hourly) < 50:
         return []
     a = atr(candles)
@@ -250,6 +256,8 @@ def detect(symbol, candles, hourly, ticker):
     c, prev = candles[-1], candles[-2]
     highs, lows = swings(candles, 'high'), swings(candles, 'low')
     signals = []
+    def signal_for(*args, **kwargs):
+        return make_signal(*args, **kwargs, timeframe=timeframe)
     resistance = list(horizontal_levels(highs, len(candles), a))
     support = list(horizontal_levels(lows, len(candles), a))
     ratio = volume_ratio(candles, -2)
@@ -267,7 +275,7 @@ def detect(symbol, candles, hourly, ticker):
                 candidates.append((abs(c['close']-level), level, count))
         if candidates:
             _, level, count = min(candidates)
-            signals.append(make_signal(symbol, kind, long, candles, hourly, ticker, level, count, ratio, True))
+            signals.append(signal_for(symbol, kind, long, candles, hourly, ticker, level, count, ratio, True))
     for long, points, kind in [(True, lows, 'support_bounce_long'), (False, highs, 'resistance_reject_short')]:
         if len(points) < 2:
             continue
@@ -289,7 +297,7 @@ def detect(symbol, candles, hourly, ticker):
                      and c['close'] < c['open']
                      and (c['high']-c['open'] >= body*0.5 or c['close'] <= c['low']+span/2))
         if touches >= 2 and valid and trend_ok(hourly, long):
-            signals.append(make_signal(symbol, kind, long, candles, hourly, ticker, level, touches, volume_ratio(candles), True))
+            signals.append(signal_for(symbol, kind, long, candles, hourly, ticker, level, touches, volume_ratio(candles), True))
     # Contested / range positions: mixed bullish-bearish candles battling at
     # a repeatedly tested level. No strong trend required; the opportunity
     # is the level quality plus a rejection or false-break candle.
@@ -309,13 +317,13 @@ def detect(symbol, candles, hourly, ticker):
                 break
             rejection, engulf, false_break, stop_fb = range_pattern(c, prev, long, level, a)
             if false_break and ratio_c >= 1.0:
-                signal = make_signal(
+                signal = signal_for(
                     symbol, false_kind, long, candles, hourly, ticker, level, count,
                     ratio_c, True, note='假突破收回，多空博弈位，止损放影线外',
                     trend_mode='soft', stop_override=stop_fb)
             elif battle and (rejection or engulf) and ratio_c >= 0.3:
                 note = '震荡博弈位：阴阳交替、位被反复测试' + ('，吞没确认' if engulf else '，拒绝形态确认')
-                signal = make_signal(
+                signal = signal_for(
                     symbol, range_kind, long, candles, hourly, ticker, level, count,
                     ratio_c, True, note=note, trend_mode='soft')
             else:
@@ -323,13 +331,15 @@ def detect(symbol, candles, hourly, ticker):
             if signal:
                 signals.append(signal)
                 break
-    change4h = (c['close']/candles[-17]['close']-1)*100
+    # Compare closes exactly four hours apart in either primary timeframe.
+    bars_4h = 16 if timeframe == '15m' else 4
+    change4h = (c['close']/candles[-1-bars_4h]['close']-1)*100
     pumped = change4h >= 25 or float(ticker.get('priceChangePercent', 0)) >= 50
     # First close below EMA20 only; already-below is a stale exhaustion state.
     if (pumped and ratio_c >= 1.2 and len(highs) >= 2 and highs[-1][1] < highs[-2][1]
             and prev['close'] >= ema([x['close'] for x in candles[:-1]], 20)
             and c['close'] < ema([x['close'] for x in candles], 20)):
-        signals.append(make_signal(symbol, 'pump_exhaustion_short', False, candles, hourly,
+        signals.append(signal_for(symbol, 'pump_exhaustion_short', False, candles, hourly,
                                    ticker, highs[-1][1], 2, ratio_c, True, risk='high',
                                    note='不在上升区间接空，只观察等确认'))
     return [s for s in signals if s is not None]
@@ -380,11 +390,14 @@ def scan_symbol(symbol, ticker, cutoff_ms=None):
         cutoff_ms = int(time.time()*1000)
     rows15 = request('/fapi/v1/klines', {'symbol': symbol, 'interval': '15m', 'limit': 220})
     rows1h = request('/fapi/v1/klines', {'symbol': symbol, 'interval': '1h', 'limit': 120})
+    rows4h = request('/fapi/v1/klines', {'symbol': symbol, 'interval': '4h', 'limit': 120})
     candles = closed_klines(rows15, cutoff_ms, 900_000)
     hourly = closed_klines(rows1h, cutoff_ms, 3_600_000)
-    if len(candles) < 50 or len(hourly) < 50:
+    four_hourly = closed_klines(rows4h, cutoff_ms, 14_400_000)
+    if len(candles) < 50 or len(hourly) < 50 or len(four_hourly) < 60:
         raise ValueError('insufficient closed candles')
-    return detect(symbol, candles, hourly, ticker)
+    return (detect(symbol, candles, hourly, ticker)
+            + detect(symbol, hourly, four_hourly, ticker, timeframe='1h'))
 
 
 def main(argv=None):
@@ -427,9 +440,12 @@ def main(argv=None):
                     results = future.result()
                     output['scanned'] += 1
                     if results:
-                        best = max(results, key=lambda s: s['score'])
-                        if best['score'] >= args.min_score:
-                            output['signals'].append(best)
+                        for timeframe in ('15m', '1h'):
+                            candidates = [s for s in results if s.get('timeframe', '15m') == timeframe]
+                            if candidates:
+                                best = max(candidates, key=lambda s: s['score'])
+                                if best['score'] >= args.min_score:
+                                    output['signals'].append(best)
                 except RateLimited:
                     STOP.set()
                     output['failed'] += 1

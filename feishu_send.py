@@ -33,10 +33,12 @@ def fmt_price(x):
 def format_signal(s):
     grade = '强信号' if s['score'] >= STRONG_SCORE else '观察级'
     side = '做多观察' if s['side'] == 'long' else '做空观察'
+    timeframe = s.get('timeframe', '15m')
+    period = {'15m': '短线 15m', '1h': '长趋势 1h'}.get(timeframe, timeframe)
     rec = s.get('recommended') or {}
     pnl = s.get('pnl_10u_margin_10x') or {}
     lines = [
-        f"【{grade} {s['score']}分】{s.get('name') or s['symbol']} {side}｜{TYPE_CN.get(s['type'], s['type'])}",
+        f"【{grade} {s['score']}分｜{period}】{s.get('name') or s['symbol']} {side}｜{TYPE_CN.get(s['type'], s['type'])}",
         f"入场区 {fmt_price(s['entry_zone'][0])}–{fmt_price(s['entry_zone'][1])}"
         f"（{s.get('entry_note', '')}）",
         f"止损 {fmt_price(s['stop'])}｜止盈1 {fmt_price(s['tp1'])}｜止盈2 {fmt_price(s['tp2'])}",
