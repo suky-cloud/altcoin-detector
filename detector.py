@@ -17,6 +17,8 @@ STOP = threading.Event()
 REMINDER_SCORE = 70
 STRONG_SCORE = 75
 FEE_RATE = 0.0005
+REGIME_WITH_TREND = 4
+REGIME_AGAINST_TREND = -6
 
 
 class RateLimited(Exception):
@@ -78,6 +80,42 @@ def swings(candles, key):
     return [(i, c[key]) for i, c in enumerate(candles) if 2 <= i < len(candles)-2
             and all((c[key] > candles[j][key] if high else c[key] < candles[j][key])
                     for j in (i-2, i-1, i+1, i+2))]
+
+
+def market_regime(cutoff_ms):
+    """Require both majors' price and their last two swing pairs to agree."""
+    directions = []
+    for symbol in ('BTCUSDT', 'ETHUSDT'):
+        try:
+            rows = request('/fapi/v1/klines', {'symbol': symbol, 'interval': '4h', 'limit': 120})
+            candles = closed_klines(rows, cutoff_ms, 14_400_000)
+            highs, lows = swings(candles, 'high'), swings(candles, 'low')
+            if len(candles) < 60 or len(highs) < 2 or len(lows) < 2:
+                return 'neutral'
+            closes = [c['close'] for c in candles]
+            average = ema(closes, 50)
+            if closes[-1] < average and highs[-1][1] < highs[-2][1] and lows[-1][1] < lows[-2][1]:
+                directions.append('bearish')
+            elif closes[-1] > average and highs[-1][1] > highs[-2][1] and lows[-1][1] > lows[-2][1]:
+                directions.append('bullish')
+            else:
+                return 'neutral'
+        except Exception:
+            return 'neutral'
+    return directions[0] if directions[0] == directions[1] else 'neutral'
+
+
+def apply_regime(signal, regime):
+    aligned = (regime == 'bullish' and signal.get('side') == 'long'
+               or regime == 'bearish' and signal.get('side') == 'short')
+    adjustment = 0 if regime == 'neutral' else (REGIME_WITH_TREND if aligned else REGIME_AGAINST_TREND)
+    signal['regime'], signal['regime_adj'] = regime, adjustment
+    # Apply the existing cap after the adjustment, using the uncapped raw score.
+    signal['score'] = max(0, min(signal.get('score_cap', 100), signal.get('raw_score', signal['score']) + adjustment))
+    label = {'bearish': '偏空', 'bullish': '偏多', 'neutral': '中性'}[regime]
+    explanation = '顺势加分' if adjustment > 0 else ('逆大趋势，扣分' if adjustment < 0 else '不调整分数')
+    signal.setdefault('reasons', []).append(f'大趋势{label}，{explanation}')
+    return signal
 
 
 def horizontal_levels(points, length, a):
@@ -412,7 +450,7 @@ def main(argv=None):
     STOP.clear()
     cutoff_ms = int(time.time()*1000)
     scanned_at = dt.datetime.fromtimestamp(cutoff_ms/1000, dt.timezone.utc)
-    output = dict(scanned_at=scanned_at.isoformat(), universe=0, scanned=0, failed=0, errors=[], signals=[])
+    output = dict(scanned_at=scanned_at.isoformat(), universe=0, scanned=0, failed=0, errors=[], signals=[], regime='neutral')
     try:
         tickers = request('/fapi/v1/ticker/24hr')
         ticker_map = {}
@@ -430,6 +468,7 @@ def main(argv=None):
                 raise ValueError('no valid 24h tickers')
             symbols = universe(request('/fapi/v1/exchangeInfo'), ticker_map.values(), args.top)
         output['universe'] = len(symbols)
+        output['regime'] = market_regime(cutoff_ms)
         with ThreadPoolExecutor(max_workers=8) as pool:
             futures = {pool.submit(scan_symbol, symbol, ticker_map.get(symbol), cutoff_ms): symbol
                        for symbol in symbols}
@@ -440,6 +479,8 @@ def main(argv=None):
                     results = future.result()
                     output['scanned'] += 1
                     if results:
+                        for signal in results:
+                            apply_regime(signal, output['regime'])
                         for timeframe in ('15m', '1h'):
                             candidates = [s for s in results if s.get('timeframe', '15m') == timeframe]
                             if candidates:

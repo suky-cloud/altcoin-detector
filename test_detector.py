@@ -218,6 +218,42 @@ class PatternTests(unittest.TestCase):
         self.assertEqual(detector.swings(rows, 'high'), [])
 
 
+class RegimeTests(unittest.TestCase):
+    def test_adjustments_and_caps(self):
+        for regime, side, adjustment in [('bearish', 'short', 4), ('bearish', 'long', -6),
+                                         ('bullish', 'long', 4), ('bullish', 'short', -6),
+                                         ('neutral', 'long', 0), ('neutral', 'short', 0)]:
+            signal = dict(side=side, score=80, raw_score=80, score_cap=100, reasons=[])
+            detector.apply_regime(signal, regime)
+            self.assertEqual((signal['score'], signal['regime_adj'], signal['regime']),
+                             (80 + adjustment, adjustment, regime))
+            self.assertTrue(signal['reasons'])
+        signal = dict(side='short', score=69, raw_score=80, score_cap=69, reasons=[])
+        self.assertEqual(detector.apply_regime(signal, 'bearish')['score'], 69)
+
+    def test_market_agreement_and_missing_data(self):
+        down = [candle(i, o=150-i*.5, h=151-i*.5, l=149-i*.5, c=150-i*.5) for i in range(80)]
+        for i in (55, 70):
+            down[i]['high'] += 4
+            down[i]['low'] -= 4
+        up = mirrored(down)
+        for inputs, expected in [([down, down], 'bearish'), ([up, up], 'bullish'),
+                                 ([down, up], 'neutral'), ([down, []], 'neutral'),
+                                 ([[], down], 'neutral')]:
+            with patch.object(detector, 'request', side_effect=inputs), \
+                    patch.object(detector, 'closed_klines', side_effect=lambda rows, cutoff, interval: rows):
+                self.assertEqual(detector.market_regime(123), expected)
+        with patch.object(detector, 'request', side_effect=TimeoutError):
+            self.assertEqual(detector.market_regime(123), 'neutral')
+
+    def test_reminder_preserves_and_displays_regime(self):
+        signal = detector.apply_regime(sample_signal(long=False), 'bearish')
+        filtered = hook_filter.select_signals([signal], {}, 100)
+        self.assertEqual(filtered[0]['regime'], 'bearish')
+        self.assertEqual(filtered[0]['regime_adj'], 4)
+        self.assertIn('大趋势：偏空', feishu_send.format_signal(filtered[0]))
+
+
 class ScoreAndRiskTests(unittest.TestCase):
     def test_overheat_penalty_boundary(self):
         for long, sign in [(True, 1), (False, -1)]:

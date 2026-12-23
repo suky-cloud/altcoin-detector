@@ -17,7 +17,7 @@ KEEP = ("symbol", "name", "type", "timeframe", "side", "score", "score_breakdown
         "level", "entry_zone", "entry_note", "stop", "tp1", "tp2", "rr_tp1",
         "vol_ratio", "change_24h_pct", "candle_time", "reasons", "note",
         "raw_score", "score_cap", "invalidation", "risk", "chart_url",
-        "pnl_10u_margin_10x", "recommended")
+        "pnl_10u_margin_10x", "recommended", "regime", "regime_adj")
 
 
 def load_state(path, now):
@@ -81,7 +81,7 @@ def process(data, state_path, dry, emit):
         now = time.time()
         seen = load_state(state_path, now)
         fresh = select_signals(data["signals"], seen, now)
-        payload = {key: data.get(key) for key in ("scanned", "failed", "scanned_at")}
+        payload = {key: data.get(key) for key in ("scanned", "failed", "scanned_at", "regime")}
         payload.update(new=fresh, errors=data.get("errors", []))
         status = emit(payload)
         if not dry and status == 0:

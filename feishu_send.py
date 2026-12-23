@@ -39,6 +39,7 @@ def format_signal(s):
     pnl = s.get('pnl_10u_margin_10x') or {}
     lines = [
         f"【{grade} {s['score']}分｜{period}】{s.get('name') or s['symbol']} {side}｜{TYPE_CN.get(s['type'], s['type'])}",
+        f"大趋势：{ {'bearish': '偏空', 'bullish': '偏多', 'neutral': '中性'}.get(s.get('regime'), '中性') }",
         f"入场区 {fmt_price(s['entry_zone'][0])}–{fmt_price(s['entry_zone'][1])}"
         f"（{s.get('entry_note', '')}）",
         f"止损 {fmt_price(s['stop'])}｜止盈1 {fmt_price(s['tp1'])}｜止盈2 {fmt_price(s['tp2'])}",
