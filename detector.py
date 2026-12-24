@@ -62,6 +62,24 @@ def apply_funding(signal, funding):
     rate, next_time = funding.get(signal['symbol'], (None, None))
     signal.update(funding_rate=rate, funding_rate_pct=rate * 100 if rate is not None else None,
                   next_funding_time=next_time)
+    adjustment = 0
+    if rate:
+        paying = signal.get('side') == ('long' if rate > 0 else 'short')
+        magnitude = abs(rate)
+        if paying:
+            adjustment = -10 if magnitude >= 0.001 else (-5 if magnitude >= 0.0005 else (-2 if magnitude >= 0.0003 else 0))
+        else:
+            adjustment = 3 if magnitude >= 0.001 else (2 if magnitude >= 0.0005 else 0)
+        if adjustment:
+            position = '付费' if paying else '收费'
+            signal.setdefault('reasons', []).append(
+                f'资金费率 {rate * 100:g}%/8h，信号方向{position}，分数调整 {adjustment:+d}')
+    signal['funding_adj'] = adjustment
+    signal.setdefault('score_breakdown', {})['funding'] = adjustment
+    if 'score' in signal:
+        base = signal.get('raw_score', signal['score'] - signal.get('regime_adj', 0))
+        signal['score'] = max(0, min(signal.get('score_cap', 100),
+                                     base + signal.get('regime_adj', 0) + adjustment))
     if rate is not None and abs(rate) >= 0.0005:
         payer = '多头付费' if rate > 0 else '空头付费'
         paying = signal.get('side') == ('long' if rate > 0 else 'short')

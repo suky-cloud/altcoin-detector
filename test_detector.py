@@ -43,15 +43,45 @@ class FundingTests(unittest.TestCase):
             detector.apply_funding(s, {'A': (rate, '2024-01-01T00:00:00+00:00')})
             self.assertAlmostEqual(s['funding_rate_pct'], rate * 100)
             if expected:
-                self.assertIn(expected, s['reasons'][0])
-                self.assertIn(phrase, s['reasons'][0])
-                self.assertIn('多头付费' if rate > 0 else '空头付费', s['reasons'][0])
+                warning = next(reason for reason in s['reasons'] if expected in reason)
+                self.assertIn(phrase, warning)
+                self.assertIn('多头付费' if rate > 0 else '空头付费', warning)
             else:
-                self.assertFalse(s['reasons'])
+                self.assertEqual(s['funding_adj'], -2)
             if abs(rate) >= 0.001:
                 self.assertIn('high；高风险提示', s['risk'])
             else:
                 self.assertEqual(s['risk'], 'high')
+
+    def test_score_adjustments_and_caps(self):
+        for side, sign in (('long', 1), ('short', -1)):
+            for magnitude, paying_adj, receiving_adj in (
+                    (0, 0, 0), (0.0002999, 0, 0), (0.0003, -2, 0),
+                    (0.0004999, -2, 0), (0.0005, -5, 2),
+                    (0.0009999, -5, 2), (0.001, -10, 3)):
+                for direction, expected in ((1, paying_adj), (-1, receiving_adj)):
+                    with self.subTest(side=side, magnitude=magnitude, direction=direction):
+                        signal = dict(symbol='A', side=side, score=80, raw_score=80,
+                                      score_cap=100, reasons=[], score_breakdown={})
+                        detector.apply_regime(signal, 'bullish')
+                        detector.apply_funding(signal, {'A': (sign * direction * magnitude, None)})
+                        self.assertEqual(signal['funding_adj'], expected)
+                        self.assertEqual(signal['score_breakdown']['funding'], expected)
+                        self.assertEqual(signal['score'], 80 + signal['regime_adj'] + expected)
+                        if expected:
+                            self.assertTrue(any(f'分数调整 {expected:+d}' in r for r in signal['reasons']))
+        for cap in (69, 74):
+            signal = dict(symbol='A', side='long', score=cap, raw_score=90,
+                          score_cap=cap, reasons=[])
+            detector.apply_regime(signal, 'bullish')
+            detector.apply_funding(signal, {'A': (-0.001, None)})
+            self.assertEqual(signal['score'], cap)
+        signal = dict(symbol='A', side='long', score=3, raw_score=3, score_cap=100, reasons=[])
+        detector.apply_regime(signal, 'neutral')
+        detector.apply_funding(signal, {'A': (0.001, None)})
+        self.assertEqual(signal['score'], 0)
+        detector.apply_funding(signal, {})
+        self.assertEqual((signal['funding_adj'], signal['score_breakdown']['funding'], signal['score']), (0, 0, 3))
 
     def test_scan_funding_failure_and_rate_limit(self):
         signal = {'symbol': 'A', 'side': 'long', 'score': 80}
