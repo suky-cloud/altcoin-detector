@@ -13,9 +13,13 @@ import time
 from detector import REMINDER_SCORE
 
 COOLDOWN = 6 * 3600
+# Alert gate (2026-12-24 user decision): only strong, liquid signals remind.
+# Logging still records >=60 for forward validation of the filtered-out pool.
+ALERT_SCORE = 75
+ALERT_MIN_QUOTE_VOLUME_24H = 50_000_000
 KEEP = ("symbol", "name", "type", "timeframe", "side", "score", "score_breakdown", "price",
         "level", "entry_zone", "entry_note", "stop", "tp1", "tp2", "rr_tp1",
-        "vol_ratio", "change_24h_pct", "candle_time", "reasons", "note",
+        "vol_ratio", "change_24h_pct", "quote_volume_24h", "candle_time", "reasons", "note",
         "raw_score", "score_cap", "invalidation", "risk", "chart_url",
         "pnl_10u_margin_10x", "recommended", "regime", "regime_adj",
         "funding_rate", "funding_rate_pct", "next_funding_time")
@@ -75,7 +79,9 @@ def incomplete(data):
 def select_signals(signals, seen, now):
     fresh = []
     for sig in sorted(signals, key=lambda s: -s["score"]):
-        if not REMINDER_SCORE <= sig["score"] <= 100:
+        if not ALERT_SCORE <= sig["score"] <= 100:
+            continue
+        if (sig.get("quote_volume_24h") or 0) < ALERT_MIN_QUOTE_VOLUME_24H:
             continue
         legacy_key = sig["symbol"] + "|" + sig["type"]
         timeframe = sig.get("timeframe", "15m")

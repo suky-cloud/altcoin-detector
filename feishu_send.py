@@ -79,7 +79,9 @@ def format_signal(s):
 
 
 def message_text(data):
-    signals = [s for s in hook_filter.checked_signals(data, 'new') if s['score'] >= REMINDER_SCORE]
+    signals = [s for s in hook_filter.checked_signals(data, 'new')
+               if s['score'] >= hook_filter.ALERT_SCORE
+               and (s.get('quote_volume_24h') or 0) >= hook_filter.ALERT_MIN_QUOTE_VOLUME_24H]
     if hook_filter.incomplete(data):
         print('扫描不完整', file=sys.stderr)
     if data.get('warnings'):

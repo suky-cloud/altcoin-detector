@@ -22,7 +22,7 @@ def hourly():
     return [candle(i, 99, 101, 98, 100) for i in range(60)]
 
 
-TICKER = {'quoteVolume': '10000000', 'priceChangePercent': '5'}
+TICKER = {'quoteVolume': '100000000', 'priceChangePercent': '5'}
 
 
 class FundingTests(unittest.TestCase):
@@ -567,11 +567,11 @@ class ReminderTests(unittest.TestCase):
 
     def test_cooldown_threshold_and_backfill(self):
         seen = {s+'|t': {'ts': 1, 'score': 70} for s in 'ABC'}
-        signals = [dict(symbol=s, type='t', score=95-i) for i, s in enumerate('ABCDEFG')]
+        signals = [dict(symbol=s, type='t', score=95-i, quote_volume_24h=60_000_000) for i, s in enumerate('ABCDEFG')]
         self.assertEqual([s['symbol'] for s in hook_filter.select_signals(signals, seen, 21600)],
                          list('DEF'))
         self.assertNotIn('G|t', seen)
-        signals = [dict(symbol='A', type=t, score=n) for t, n in [('t', 70), ('u', 75), ('v', 69)]]
+        signals = [dict(symbol='A', type=t, score=n, quote_volume_24h=60_000_000) for t, n in [('t', 75), ('u', 80), ('v', 74)]]
         self.assertEqual([s['type'] for s in hook_filter.select_signals(signals, seen, 21601)], ['u', 't'])
 
 
@@ -601,16 +601,16 @@ class ReminderTests(unittest.TestCase):
         self.assertEqual(len(emitted), 1)
 
     def test_dry_run_has_no_side_effects_and_displays_grades(self):
-        self.data['signals'] = [dict(sample_signal(), score=n, symbol=str(n)) for n in (69, 70, 74, 75)]
+        self.data['signals'] = [dict(sample_signal(), score=n, symbol=str(n)) for n in (74, 75, 80)]
         out = io.StringIO()
         with patch('sys.stdin', io.StringIO(json.dumps(self.data))), redirect_stdout(out), \
                 patch.object(feishu_send.urllib.request, 'urlopen') as send:
             self.assertEqual(feishu_send.main(['--dry-run', '--state', str(self.path)]), 0)
             send.assert_not_called()
         self.assertEqual(list(self.path.parent.iterdir()), [])
-        self.assertIn('强信号 75分', out.getvalue())
-        self.assertEqual(out.getvalue().count('观察级'), 2)
-        self.assertNotIn('69分', out.getvalue())
+        self.assertIn('强信号 80分', out.getvalue())
+        self.assertEqual(out.getvalue().count('观察级'), 0)
+        self.assertNotIn('74分', out.getvalue())
 
     def test_state_only_committed_after_successful_delivery(self):
         def run():

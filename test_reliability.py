@@ -185,7 +185,7 @@ class RunnerTests(unittest.TestCase):
         if not fixture.exists():
             self.skipTest('local scan fixture not published')
         code, report = self.invoke_runner('--dry-run', '--input', str(fixture))
-        self.assertEqual((code, len(report['new']), report['delivery']), (0, 3, 'preview'))
+        self.assertEqual((code, len(report['new']), report['delivery']), (0, 1, 'preview'))
         with self.assertRaises(SystemExit):
             self.invoke_runner('--input', str(fixture))
         self.ssh.assert_not_called()
