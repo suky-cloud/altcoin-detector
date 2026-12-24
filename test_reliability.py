@@ -182,6 +182,8 @@ class RunnerTests(unittest.TestCase):
 
     def test_dry_replay_and_input_guard(self):
         fixture = Path(__file__).with_name('scan-v2.json')
+        if not fixture.exists():
+            self.skipTest('local scan fixture not published')
         code, report = self.invoke_runner('--dry-run', '--input', str(fixture))
         self.assertEqual((code, len(report['new']), report['delivery']), (0, 3, 'preview'))
         with self.assertRaises(SystemExit):
