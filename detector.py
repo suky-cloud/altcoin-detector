@@ -117,7 +117,7 @@ def swings(candles, key):
                     for j in (i-2, i-1, i+1, i+2))]
 
 
-def market_regime(cutoff_ms):
+def market_regime(cutoff_ms, warnings=None):
     """Require both majors' price and their last two swing pairs to agree."""
     directions = []
     for symbol in ('BTCUSDT', 'ETHUSDT'):
@@ -125,7 +125,9 @@ def market_regime(cutoff_ms):
             rows = request('/fapi/v1/klines', {'symbol': symbol, 'interval': '4h', 'limit': 120})
             candles = closed_klines(rows, cutoff_ms, 14_400_000)
             highs, lows = swings(candles, 'high'), swings(candles, 'low')
-            if len(candles) < 60 or len(highs) < 2 or len(lows) < 2:
+            if len(candles) < 60:
+                raise ValueError('insufficient regime history')
+            if len(highs) < 2 or len(lows) < 2:
                 return 'neutral'
             closes = [c['close'] for c in candles]
             average = ema(closes, 50)
@@ -135,7 +137,11 @@ def market_regime(cutoff_ms):
                 directions.append('bullish')
             else:
                 return 'neutral'
-        except Exception:
+        except RateLimited:
+            raise
+        except Exception as exc:
+            if warnings is not None:
+                warnings.append({'source': 'regime', 'symbol': symbol, 'error': type(exc).__name__})
             return 'neutral'
     return directions[0] if directions[0] == directions[1] else 'neutral'
 
@@ -485,7 +491,8 @@ def main(argv=None):
     STOP.clear()
     cutoff_ms = int(time.time()*1000)
     scanned_at = dt.datetime.fromtimestamp(cutoff_ms/1000, dt.timezone.utc)
-    output = dict(scanned_at=scanned_at.isoformat(), universe=0, scanned=0, failed=0, errors=[], signals=[], regime='neutral')
+    output = dict(scanned_at=scanned_at.isoformat(), universe=0, scanned=0, failed=0,
+                  errors=[], warnings=[], signals=[], regime='neutral')
     try:
         tickers = request('/fapi/v1/ticker/24hr')
         ticker_map = {}
@@ -503,14 +510,19 @@ def main(argv=None):
                 raise ValueError('no valid 24h tickers')
             symbols = universe(request('/fapi/v1/exchangeInfo'), ticker_map.values(), args.top)
         output['universe'] = len(symbols)
+        if not symbols:
+            raise ValueError('empty scan universe')
         try:
             funding = funding_map(request('/fapi/v1/premiumIndex'))
+            missing = len(set(symbols) - funding.keys())
+            if missing:
+                output['warnings'].append({'source': 'funding', 'missing': missing})
         except RateLimited:
-            output['failed'] = len(symbols)
             raise
-        except Exception:
+        except Exception as exc:
+            output['warnings'].append({'source': 'funding', 'error': type(exc).__name__})
             funding = {}
-        output['regime'] = market_regime(cutoff_ms)
+        output['regime'] = market_regime(cutoff_ms, output['warnings'])
         with ThreadPoolExecutor(max_workers=8) as pool:
             futures = {pool.submit(scan_symbol, symbol, ticker_map.get(symbol), cutoff_ms): symbol
                        for symbol in symbols}
@@ -519,7 +531,7 @@ def main(argv=None):
                 symbol = futures[future]
                 try:
                     results = future.result()
-                    output['scanned'] += 1
+                    selected = []
                     if results:
                         for signal in results:
                             apply_regime(signal, output['regime'])
@@ -529,7 +541,9 @@ def main(argv=None):
                             if candidates:
                                 best = max(candidates, key=lambda s: s['score'])
                                 if best['score'] >= args.min_score:
-                                    output['signals'].append(best)
+                                    selected.append(best)
+                    output['signals'].extend(selected)
+                    output['scanned'] += 1
                 except RateLimited:
                     STOP.set()
                     output['failed'] += 1
@@ -545,12 +559,13 @@ def main(argv=None):
         output['signals'].sort(key=lambda s: (-s['score'], s['symbol']))
     except RateLimited:
         STOP.set()
+        output['failed'] = output['universe'] - output['scanned']
     except Exception as exc:
         output['errors'].append({'error': str(exc)})
     if STOP.is_set():
         output['errors'].append({'error': 'rate_limited'})
     print(json.dumps(output, ensure_ascii=False, indent=2 if args.pretty else None, allow_nan=False))
-    return 0 if not output['errors'] else 1
+    return int(bool(output['errors'] or output['failed'] or not output['scanned']))
 
 
 if __name__ == '__main__':

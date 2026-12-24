@@ -11,6 +11,7 @@ import http.client
 import json
 import os
 import sys
+import urllib.error
 import urllib.request
 
 import hook_filter
@@ -32,6 +33,8 @@ def fmt_price(x):
 
 
 def format_signal(s):
+    if s['side'] not in ('long', 'short'):
+        raise ValueError('invalid side')
     grade = '强信号' if s['score'] >= STRONG_SCORE else '观察级'
     side = '做多观察' if s['side'] == 'long' else '做空观察'
     timeframe = s.get('timeframe', '15m')
@@ -75,15 +78,24 @@ def format_signal(s):
     return '\n'.join(lines)
 
 
-def deliver(data, dry):
-    if data.get('errors') or data.get('failed'):
-        print('扫描不完整', json.dumps(data.get('errors'), ensure_ascii=False), file=sys.stderr)
-    signals = [s for s in data['new'] if REMINDER_SCORE <= s['score'] <= 100]
+def message_text(data):
+    signals = [s for s in hook_filter.checked_signals(data, 'new') if s['score'] >= REMINDER_SCORE]
+    if hook_filter.incomplete(data):
+        print('扫描不完整', file=sys.stderr)
+    if data.get('warnings'):
+        print('扫描降级', file=sys.stderr)
     if not signals:
+        return ''
+    json.dumps(signals, allow_nan=False)
+    return '山寨币观察候选（不下单，评分不代表胜率）\n情景按区间中值入场，含估算手续费，未计滑点和资金费。\n\n' + '\n\n'.join(
+        format_signal(s) for s in signals)
+
+
+def deliver(data, dry):
+    text = message_text(data)
+    if not text:
         print('no signals')
         return 0
-    text = '山寨币观察候选（不下单，评分不代表胜率）\n情景按区间中值入场，含估算手续费，未计滑点和资金费。\n\n' + '\n\n'.join(
-        format_signal(s) for s in signals)
     if dry:
         print(text)
         return 0
@@ -91,12 +103,13 @@ def deliver(data, dry):
     if not webhook:
         env_file = os.environ.get('ALT_DETECTOR_ENV_FILE', '.env')
         try:
-            with open(env_file) as fh:
+            with open(env_file, encoding='utf-8') as fh:
                 for line in fh:
                     if line.startswith('FEISHU_WEBHOOK_URL='):
                         webhook = line.strip().split('=', 1)[1].strip().strip('"').strip("'")
-        except OSError:
-            pass
+        except OSError as exc:
+            print(f'webhook config unavailable ({type(exc).__name__})', file=sys.stderr)
+            return 1
     if not webhook.startswith('https://open.feishu.cn/'):
         print('webhook missing/invalid', file=sys.stderr)
         return 1
@@ -107,11 +120,15 @@ def deliver(data, dry):
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
             result = json.load(resp)
+    except urllib.error.HTTPError as exc:
+        print(f'webhook HTTP {exc.code}', file=sys.stderr)
+        return 1
     except (OSError, ValueError, http.client.HTTPException) as exc:
         print(f'webhook request failed ({type(exc).__name__})', file=sys.stderr)
         return 1
-    if not isinstance(result, dict) or result.get('code') != 0:
-        print('webhook rejected message or returned invalid response', file=sys.stderr)
+    code = result.get('code') if isinstance(result, dict) else None
+    if type(code) is not int or code != 0:
+        print(f'webhook rejected code={code if type(code) is int else "invalid"}', file=sys.stderr)
         return 1
     print('sent')
     return 0
@@ -127,8 +144,9 @@ def main(argv=None):
         if args.state:
             return hook_filter.process(data, args.state, args.dry_run,
                                        lambda payload: deliver(payload, args.dry_run))
-        return deliver(data, args.dry_run) or int(bool(data.get('errors') or data.get('failed')))
-    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
+        return deliver(data, args.dry_run) or int(hook_filter.incomplete(data))
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError,
+            ImportError) as exc:
         print(f'reminder failed ({type(exc).__name__})', file=sys.stderr)
         return 1
 
