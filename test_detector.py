@@ -92,6 +92,39 @@ class FundingTests(unittest.TestCase):
 
 
 class DetectorTests(unittest.TestCase):
+    def test_timeframe_risk_parameters_and_structure_selection(self):
+        rows = [candle(i) for i in range(60)]
+        for timeframe, buffer, default, lower, upper, target in (
+                ('1h', 0.75, 1.8, 1.4, 2.5, 3.0),
+                ('15m', 0.5, 1.5, 1.2, 2.0, 2.5)):
+            for long in (True, False):
+                direction = 1 if long else -1
+                r = buffer * 4
+                def signal(multiples, **kwargs):
+                    levels = [(i, 100 + direction * multiple * r)
+                              for i, multiple in enumerate(multiples)]
+                    with patch.object(detector, 'atr', return_value=4), \
+                            patch.object(detector, 'swings', return_value=levels):
+                        return detector.make_signal('TESTUSDT', 'test', long, rows, hourly(),
+                                                    TICKER, 100, 3, 1, True,
+                                                    timeframe=timeframe, **kwargs)
+                with self.subTest(timeframe=timeframe, long=long):
+                    s = signal([])
+                    self.assertAlmostEqual(s['stop'], 100 - direction * r)
+                    self.assertAlmostEqual(s['tp1'], 100 + direction * default * r)
+                    self.assertAlmostEqual(s['tp2'], 100 + direction * target * r)
+                    self.assertEqual(any('长线档止盈止损已放大' in x for x in s['reasons']),
+                                     timeframe == '1h')
+                    s = signal([upper + 0.01, lower - 0.01, upper, lower + 0.01])
+                    self.assertAlmostEqual(s['tp1'], 100 + direction * (lower + 0.01) * r)
+                    s = signal([upper])
+                    self.assertAlmostEqual(s['tp1'], 100 + direction * upper * r)
+                    s = signal([lower - 0.01, upper + 0.01])
+                    self.assertAlmostEqual(s['tp1'], 100 + direction * default * r)
+                    s = signal([], stop_override=100 - direction * 1.5)
+                    self.assertAlmostEqual(s['stop'], 100 - direction * 1.5)
+                    self.assertIsNone(signal([], stop_override=100))
+
     def test_breakout_long(self):
         rows = [candle(i) for i in range(100)]
         rows[70]['high'] = 102

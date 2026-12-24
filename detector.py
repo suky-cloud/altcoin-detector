@@ -251,16 +251,17 @@ def make_signal(symbol, kind, long, candles, hourly, ticker, level, touches, rat
     # Zone spans the level and the confirmed close; risk is measured from its midpoint.
     zone = sorted([level, price])
     entry = sum(zone)/2
-    stop = stop_override if stop_override is not None else (level - 0.5*a if long else level + 0.5*a)
+    stop_buffer = 0.75 if timeframe == '1h' else 0.5
+    stop = stop_override if stop_override is not None else (level - stop_buffer*a if long else level + stop_buffer*a)
     direction = 1 if long else -1
     if stop <= 0 or (stop >= zone[0] if long else stop <= zone[1]):
         return None
     r = direction * (entry - stop)
-    tp1, tp2 = entry + direction*1.5*r, entry + direction*2.5*r
+    tp1_default, tp1_min, tp1_max, tp2_multiple = (
+        (1.8, 1.4, 2.5, 3.0) if timeframe == '1h' else (1.5, 1.2, 2.0, 2.5))
+    tp1, tp2 = entry + direction*tp1_default*r, entry + direction*tp2_multiple*r
     structures = swings(candles[:-1], 'high' if long else 'low')
-    # TP1 structure capped at 2.0R: a far super-level makes expectancy look
-    # inflated; distant structure belongs to TP2 territory, not TP1.
-    eligible = [v for _, v in structures if 1.2*r <= direction*(v-entry) <= 2.0*r]
+    eligible = [v for _, v in structures if tp1_min*r <= direction*(v-entry) <= tp1_max*r]
     if eligible:
         tp1 = min(eligible, key=lambda v: direction*(v-entry))
     if tp2 <= 0 or direction*(tp2-tp1) <= 0:
@@ -268,6 +269,8 @@ def make_signal(symbol, kind, long, candles, hourly, ticker, level, touches, rat
     structure = ('两个摆动高点依次降低' if kind == 'pump_exhaustion_short'
                  else f'测试或触线 {touches} 次')
     reasons = ['观察候选，需人工确认', structure, f'量比 {ratio:.2f}']
+    if timeframe == '1h':
+        reasons.append('长线档止盈止损已放大（假突破止损规则不变）')
     if aligned:
         reasons.append(f'{trend_label}趋势对齐')
     elif trend_mode == 'soft':
