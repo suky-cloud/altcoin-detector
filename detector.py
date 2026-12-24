@@ -39,6 +39,41 @@ def request(path, params=None):
         raise
 
 
+def funding_map(rows):
+    """Parse the bulk premium index, ignoring malformed individual records."""
+    if not isinstance(rows, list):
+        raise ValueError('invalid premium index response')
+    result = {}
+    for row in rows:
+        try:
+            symbol = row['symbol']
+            rate = float(row['lastFundingRate'])
+            timestamp = int(row['nextFundingTime'])
+            if not isinstance(symbol, str) or not symbol or not math.isfinite(rate) or timestamp <= 0:
+                continue
+            next_time = dt.datetime.fromtimestamp(timestamp / 1000, dt.timezone.utc).isoformat()
+            result[symbol] = (rate, next_time)
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            continue
+    return result
+
+
+def apply_funding(signal, funding):
+    rate, next_time = funding.get(signal['symbol'], (None, None))
+    signal.update(funding_rate=rate, funding_rate_pct=rate * 100 if rate is not None else None,
+                  next_funding_time=next_time)
+    if rate is not None and abs(rate) >= 0.0005:
+        payer = '多头付费' if rate > 0 else '空头付费'
+        paying = signal.get('side') == ('long' if rate > 0 else 'short')
+        level = '资金费率极高' if abs(rate) >= 0.001 else '资金费率偏高'
+        position = '你在付费' if paying else '你在收费'
+        warning = f'{level} {rate * 100:g}%/8h，{payer}，{position}'
+        signal.setdefault('reasons', []).append(warning)
+        if abs(rate) >= 0.001:
+            signal['risk'] = f"{signal.get('risk', 'normal')}；高风险提示：{warning}"
+    return signal
+
+
 def closed_klines(rows, now_ms=None, interval_ms=None):
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
     candles = []
@@ -468,6 +503,13 @@ def main(argv=None):
                 raise ValueError('no valid 24h tickers')
             symbols = universe(request('/fapi/v1/exchangeInfo'), ticker_map.values(), args.top)
         output['universe'] = len(symbols)
+        try:
+            funding = funding_map(request('/fapi/v1/premiumIndex'))
+        except RateLimited:
+            output['failed'] = len(symbols)
+            raise
+        except Exception:
+            funding = {}
         output['regime'] = market_regime(cutoff_ms)
         with ThreadPoolExecutor(max_workers=8) as pool:
             futures = {pool.submit(scan_symbol, symbol, ticker_map.get(symbol), cutoff_ms): symbol
@@ -481,6 +523,7 @@ def main(argv=None):
                     if results:
                         for signal in results:
                             apply_regime(signal, output['regime'])
+                            apply_funding(signal, funding)
                         for timeframe in ('15m', '1h'):
                             candidates = [s for s in results if s.get('timeframe', '15m') == timeframe]
                             if candidates:

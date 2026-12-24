@@ -6,6 +6,7 @@ FEISHU_WEBHOOK_URL environment variable, or from an env file named by
 ALT_DETECTOR_ENV_FILE (default: ./.env). --dry-run prints instead of sending.
 """
 import argparse
+import datetime as dt
 import http.client
 import json
 import os
@@ -44,6 +45,19 @@ def format_signal(s):
         f"（{s.get('entry_note', '')}）",
         f"止损 {fmt_price(s['stop'])}｜止盈1 {fmt_price(s['tp1'])}｜止盈2 {fmt_price(s['tp2'])}",
     ]
+    funding = s.get('funding_rate_pct')
+    if funding is None:
+        lines.append('资金费率：无数据')
+    else:
+        payer = '多头付费' if funding > 0 else ('空头付费' if funding < 0 else '无付费')
+        try:
+            next_time = dt.datetime.fromisoformat(s['next_funding_time'].replace('Z', '+00:00'))
+            if next_time.tzinfo is None:
+                raise ValueError('missing timezone')
+            settlement = next_time.astimezone(dt.timezone(dt.timedelta(hours=8))).strftime('%H:%M')
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+            settlement = '无数据'
+        lines.append(f'资金费率 {funding:g}%/8h（{payer}），下次结算时间（北京时间 {settlement}）')
     if rec:
         label = '超预算，仅对照' if rec.get('over_budget') else '推荐杠杆'
         lines.append(

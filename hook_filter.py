@@ -17,7 +17,8 @@ KEEP = ("symbol", "name", "type", "timeframe", "side", "score", "score_breakdown
         "level", "entry_zone", "entry_note", "stop", "tp1", "tp2", "rr_tp1",
         "vol_ratio", "change_24h_pct", "candle_time", "reasons", "note",
         "raw_score", "score_cap", "invalidation", "risk", "chart_url",
-        "pnl_10u_margin_10x", "recommended", "regime", "regime_adj")
+        "pnl_10u_margin_10x", "recommended", "regime", "regime_adj",
+        "funding_rate", "funding_rate_pct", "next_funding_time")
 
 
 def load_state(path, now):

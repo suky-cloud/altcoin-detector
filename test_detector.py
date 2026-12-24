@@ -25,6 +25,72 @@ def hourly():
 TICKER = {'quoteVolume': '10000000', 'priceChangePercent': '5'}
 
 
+class FundingTests(unittest.TestCase):
+    def test_bulk_mapping_and_invalid_records(self):
+        rows = [{'symbol': 'A', 'lastFundingRate': '0.0001', 'nextFundingTime': 1704067200000},
+                {'symbol': 'B', 'lastFundingRate': 'NaN', 'nextFundingTime': 1},
+                {'symbol': 'C', 'lastFundingRate': '0.1', 'nextFundingTime': 0}, None]
+        self.assertEqual(detector.funding_map(rows), {'A': (0.0001, '2024-01-01T00:00:00+00:00')})
+        with self.assertRaises(ValueError):
+            detector.funding_map({})
+
+    def test_thresholds_and_payment_direction(self):
+        for rate, side, expected, phrase in [
+            (0.000499, 'long', None, None), (0.0005, 'long', '偏高', '你在付费'),
+            (0.001, 'short', '极高', '你在收费'), (-0.0005, 'short', '偏高', '你在付费'),
+            (-0.001, 'long', '极高', '你在收费')]:
+            s = {'symbol': 'A', 'side': side, 'risk': 'high', 'reasons': []}
+            detector.apply_funding(s, {'A': (rate, '2024-01-01T00:00:00+00:00')})
+            self.assertAlmostEqual(s['funding_rate_pct'], rate * 100)
+            if expected:
+                self.assertIn(expected, s['reasons'][0])
+                self.assertIn(phrase, s['reasons'][0])
+                self.assertIn('多头付费' if rate > 0 else '空头付费', s['reasons'][0])
+            else:
+                self.assertFalse(s['reasons'])
+            if abs(rate) >= 0.001:
+                self.assertIn('high；高风险提示', s['risk'])
+            else:
+                self.assertEqual(s['risk'], 'high')
+
+    def test_scan_funding_failure_and_rate_limit(self):
+        signal = {'symbol': 'A', 'side': 'long', 'score': 80}
+        for failure in (TimeoutError(), detector.RateLimited()):
+            calls = []
+            def request(path, params=None):
+                calls.append(path)
+                if path == '/fapi/v1/premiumIndex':
+                    raise failure
+                return [dict(TICKER, symbol='A')]
+            out = io.StringIO()
+            with patch.object(detector, 'request', side_effect=request), \
+                    patch.object(detector, 'market_regime', return_value='neutral'), \
+                    patch.object(detector, 'scan_symbol', return_value=[signal.copy()]) as scan, \
+                    redirect_stdout(out):
+                status = detector.main(['--symbols', 'A'])
+            result = json.loads(out.getvalue())
+            self.assertEqual(calls.count('/fapi/v1/premiumIndex'), 1)
+            if isinstance(failure, detector.RateLimited):
+                self.assertEqual((status, result['failed']), (1, 1))
+                self.assertIn({'error': 'rate_limited'}, result['errors'])
+                scan.assert_not_called()
+            else:
+                self.assertEqual(status, 0)
+                self.assertIsNone(result['signals'][0]['funding_rate'])
+                self.assertIsNone(result['signals'][0]['funding_rate_pct'])
+                self.assertIsNone(result['signals'][0]['next_funding_time'])
+
+    def test_reminder_and_filter(self):
+        s = sample_signal()
+        s.update(funding_rate=-0.0005, funding_rate_pct=-0.05,
+                 next_funding_time='2024-01-01T00:00:00+00:00')
+        filtered = hook_filter.select_signals([s], {}, 10000)[0]
+        self.assertEqual(filtered['funding_rate'], -0.0005)
+        self.assertIn('资金费率 -0.05%/8h（空头付费），下次结算时间（北京时间 08:00）',
+                      feishu_send.format_signal(filtered))
+        self.assertIn('资金费率：无数据', feishu_send.format_signal(sample_signal()))
+
+
 class DetectorTests(unittest.TestCase):
     def test_breakout_long(self):
         rows = [candle(i) for i in range(100)]
